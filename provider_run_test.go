@@ -3,6 +3,7 @@ package goose_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
@@ -17,6 +18,7 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/database"
 	"github.com/stretchr/testify/require"
+	"modernc.org/sqlite"
 )
 
 func TestProviderRun(t *testing.T) {
@@ -776,6 +778,62 @@ func TestCustomStoreTableExists(t *testing.T) {
 	}
 }
 
+func TestProviderTursoUsesPooledDBForVersionStore(t *testing.T) {
+	t.Parallel()
+
+	driverName := fmt.Sprintf("sqlite_bad_conn_%s", randomAlphaNumeric(8))
+	sql.Register(driverName, &badQueryDriver{driver: &sqlite.Driver{}})
+
+	db, err := sql.Open(driverName, filepath.Join(t.TempDir(), "bad_conn.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+
+	fsys := fstest.MapFS{
+		"00001_create_foo.sql": newMapFile(`
+-- +goose Up
+CREATE TABLE foo (id INTEGER PRIMARY KEY);
+
+-- +goose Down
+DROP TABLE foo;
+`),
+	}
+	p, err := goose.NewProvider(goose.DialectTurso, db, fsys)
+	require.NoError(t, err)
+
+	results, err := p.Up(context.Background())
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+
+	current, err := p.GetDBVersion(context.Background())
+	require.NoError(t, err)
+	require.EqualValues(t, 1, current)
+}
+
+func TestProviderTursoWithSessionLockerUsesPinnedConn(t *testing.T) {
+	t.Parallel()
+
+	locker := &recordingSessionLocker{}
+	fsys := fstest.MapFS{
+		"00001_create_foo.sql": newMapFile(`
+-- +goose Up
+CREATE TABLE foo (id INTEGER PRIMARY KEY);
+
+-- +goose Down
+DROP TABLE foo;
+`),
+	}
+	p, err := goose.NewProvider(goose.DialectTurso, newDB(t), fsys, goose.WithSessionLocker(locker))
+	require.NoError(t, err)
+
+	results, err := p.Up(context.Background())
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Equal(t, 1, locker.locked)
+	require.Equal(t, 1, locker.unlocked)
+}
+
 func TestProviderApply(t *testing.T) {
 	t.Parallel()
 
@@ -873,6 +931,82 @@ func (s *customStoreSQLite3) TableExists(ctx context.Context, db database.DBTxCo
 		return false, err
 	}
 	return exists, nil
+}
+
+type badQueryDriver struct {
+	driver driver.Driver
+}
+
+func (d *badQueryDriver) Open(name string) (driver.Conn, error) {
+	conn, err := d.driver.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &badQueryConn{Conn: conn}, nil
+}
+
+type badQueryConn struct {
+	driver.Conn
+	queryCount int
+}
+
+type recordingSessionLocker struct {
+	locked   int
+	unlocked int
+}
+
+func (l *recordingSessionLocker) SessionLock(ctx context.Context, conn *sql.Conn) error {
+	l.locked++
+	return nil
+}
+
+func (l *recordingSessionLocker) SessionUnlock(ctx context.Context, conn *sql.Conn) error {
+	l.unlocked++
+	return nil
+}
+
+func (c *badQueryConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	conn, ok := c.Conn.(driver.ConnBeginTx)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	return conn.BeginTx(ctx, opts)
+}
+
+func (c *badQueryConn) ExecContext(
+	ctx context.Context,
+	query string,
+	args []driver.NamedValue,
+) (driver.Result, error) {
+	conn, ok := c.Conn.(driver.ExecerContext)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	return conn.ExecContext(ctx, query, args)
+}
+
+func (c *badQueryConn) QueryContext(
+	ctx context.Context,
+	query string,
+	args []driver.NamedValue,
+) (driver.Rows, error) {
+	c.queryCount++
+	if c.queryCount > 1 {
+		return nil, driver.ErrBadConn
+	}
+	conn, ok := c.Conn.(driver.QueryerContext)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	return conn.QueryContext(ctx, query, args)
+}
+
+func (c *badQueryConn) CheckNamedValue(value *driver.NamedValue) error {
+	conn, ok := c.Conn.(driver.NamedValueChecker)
+	if !ok {
+		return driver.ErrSkip
+	}
+	return conn.CheckNamedValue(value)
 }
 
 func getGooseVersionCount(db *sql.DB, gooseTable string) (int64, error) {

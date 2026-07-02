@@ -23,6 +23,10 @@ var (
 	errMissingZeroVersion = errors.New("missing zero version migration")
 )
 
+type txBeginner interface {
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
 func (p *Provider) prepareMigration(fsys fs.FS, m *Migration, direction bool) error {
 	switch m.Type {
 	case TypeGo:
@@ -95,7 +99,7 @@ func (p *Provider) logf(ctx context.Context, legacyMsg string, slogMsg string, a
 // empty, return nil without error.
 func (p *Provider) runMigrations(
 	ctx context.Context,
-	conn *sql.Conn,
+	db database.DBTxConn,
 	migrations []*Migration,
 	direction sqlparser.Direction,
 	byOne bool,
@@ -104,7 +108,7 @@ func (p *Provider) runMigrations(
 		if !p.cfg.disableVersioning {
 			// No need to print this message if versioning is disabled because there are no
 			// migrations being tracked in the goose version table.
-			maxVersion, err := p.getDBMaxVersion(ctx, conn)
+			maxVersion, err := p.getDBMaxVersion(ctx, db)
 			if err != nil {
 				return nil, err
 			}
@@ -155,7 +159,7 @@ func (p *Provider) runMigrations(
 			Empty:     isEmpty(m, direction.ToBool()),
 		}
 		start := time.Now()
-		if err := p.runIndividually(ctx, conn, m, direction.ToBool()); err != nil {
+		if err := p.runIndividually(ctx, db, m, direction.ToBool()); err != nil {
 			// TODO(mf): we should also return the pending migrations here, the remaining items in
 			// the apply slice.
 			result.Error = err
@@ -187,7 +191,7 @@ func (p *Provider) runMigrations(
 		)
 	}
 	if !p.cfg.disableVersioning && !byOne {
-		maxVersion, err := p.getDBMaxVersion(ctx, conn)
+		maxVersion, err := p.getDBMaxVersion(ctx, db)
 		if err != nil {
 			return nil, err
 		}
@@ -202,7 +206,7 @@ func (p *Provider) runMigrations(
 
 func (p *Provider) runIndividually(
 	ctx context.Context,
-	conn *sql.Conn,
+	db database.DBTxConn,
 	m *Migration,
 	direction bool,
 ) error {
@@ -211,7 +215,7 @@ func (p *Provider) runIndividually(
 		return err
 	}
 	if useTx && !p.cfg.isolateDDL {
-		return beginTx(ctx, conn, func(tx *sql.Tx) error {
+		return beginTx(ctx, db, func(tx *sql.Tx) error {
 			if err := p.runMigration(ctx, tx, m, direction); err != nil {
 				return err
 			}
@@ -232,10 +236,10 @@ func (p *Provider) runIndividually(
 		}
 		return p.maybeInsertOrDelete(ctx, p.db, m.Version, direction)
 	case TypeSQL:
-		if err := p.runMigration(ctx, conn, m, direction); err != nil {
+		if err := p.runMigration(ctx, db, m, direction); err != nil {
 			return err
 		}
-		return p.maybeInsertOrDelete(ctx, conn, m.Version, direction)
+		return p.maybeInsertOrDelete(ctx, db, m.Version, direction)
 	}
 	return fmt.Errorf("failed to run individual migration: neither sql or go: %v", m)
 }
@@ -258,8 +262,12 @@ func (p *Provider) maybeInsertOrDelete(
 
 // beginTx begins a transaction and runs the given function. If the function returns an error, the
 // transaction is rolled back. Otherwise, the transaction is committed.
-func beginTx(ctx context.Context, conn *sql.Conn, fn func(tx *sql.Tx) error) (retErr error) {
-	tx, err := conn.BeginTx(ctx, nil)
+func beginTx(ctx context.Context, db database.DBTxConn, fn func(tx *sql.Tx) error) (retErr error) {
+	txdb, ok := db.(txBeginner)
+	if !ok {
+		return fmt.Errorf("database connection %T does not support transactions", db)
+	}
+	tx, err := txdb.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -274,23 +282,29 @@ func beginTx(ctx context.Context, conn *sql.Conn, fn func(tx *sql.Tx) error) (re
 	return tx.Commit()
 }
 
-func (p *Provider) initialize(ctx context.Context, useLocker bool) (*sql.Conn, func() error, error) {
+func (p *Provider) initialize(ctx context.Context, useLocker bool) (database.DBTxConn, func() error, error) {
 	p.mu.Lock()
-	conn, err := p.db.Conn(ctx)
+	db, closeDB, err := p.openDBTxConn(ctx, useLocker)
 	if err != nil {
 		p.mu.Unlock()
 		return nil, nil, err
 	}
-	// cleanup is a function that cleans up the connection, and optionally, the lock.
 	cleanup := func() error {
 		p.mu.Unlock()
-		return conn.Close()
+		return closeDB()
 	}
 
 	// Handle locking if enabled and requested
 	if useLocker && p.cfg.lockEnabled {
 		// Session locker (connection-based locking)
 		if p.cfg.sessionLocker != nil {
+			conn, ok := db.(*sql.Conn)
+			if !ok {
+				return nil, nil, multierr.Append(
+					fmt.Errorf("session locker requires *sql.Conn, got %T", db),
+					cleanup(),
+				)
+			}
 			l := p.cfg.sessionLocker
 			if err := l.SessionLock(ctx, conn); err != nil {
 				return nil, nil, multierr.Append(err, cleanup())
@@ -303,7 +317,7 @@ func (p *Provider) initialize(ctx context.Context, useLocker bool) (*sql.Conn, f
 				// to SessionLock may have been canceled, and we don't want to cancel the unlock.
 				return multierr.Append(
 					l.SessionUnlock(context.WithoutCancel(ctx), conn),
-					conn.Close(),
+					closeDB(),
 				)
 			}
 		}
@@ -320,7 +334,7 @@ func (p *Provider) initialize(ctx context.Context, useLocker bool) (*sql.Conn, f
 				// have been canceled, and we don't want to cancel the unlock.
 				return multierr.Append(
 					l.Unlock(context.WithoutCancel(ctx), p.db),
-					conn.Close(),
+					closeDB(),
 				)
 			}
 		}
@@ -328,16 +342,34 @@ func (p *Provider) initialize(ctx context.Context, useLocker bool) (*sql.Conn, f
 	// If versioning is enabled, ensure the version table exists. For ad-hoc migrations, we don't
 	// need the version table because no versions are being tracked.
 	if !p.cfg.disableVersioning {
-		if err := p.ensureVersionTable(ctx, conn); err != nil {
+		if err := p.ensureVersionTable(ctx, db); err != nil {
 			return nil, nil, multierr.Append(err, cleanup())
 		}
 	}
-	return conn, cleanup, nil
+	return db, cleanup, nil
+}
+
+func (p *Provider) openDBTxConn(ctx context.Context, useLocker bool) (database.DBTxConn, func() error, error) {
+	if p.usePooledDB(useLocker) {
+		return p.db, func() error { return nil }, nil
+	}
+	conn, err := p.db.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, conn.Close, nil
+}
+
+func (p *Provider) usePooledDB(useLocker bool) bool {
+	if useLocker && p.cfg.lockEnabled && p.cfg.sessionLocker != nil {
+		return false
+	}
+	return p.dialect == DialectTurso
 }
 
 func (p *Provider) ensureVersionTable(
 	ctx context.Context,
-	conn *sql.Conn,
+	db database.DBTxConn,
 ) (retErr error) {
 	// There are 2 optimizations here:
 	//  - 1. We create the version table once per Provider instance.
@@ -350,16 +382,16 @@ func (p *Provider) ensureVersionTable(
 	// other instances see that change immediately. Worst case, all instances try to create the
 	// table at the same time, but only one will succeed and the others will retry.
 	p.versionTableOnce.Do(func() {
-		retErr = p.tryEnsureVersionTable(ctx, conn)
+		retErr = p.tryEnsureVersionTable(ctx, db)
 	})
 	return retErr
 }
 
-func (p *Provider) tryEnsureVersionTable(ctx context.Context, conn *sql.Conn) error {
+func (p *Provider) tryEnsureVersionTable(ctx context.Context, db database.DBTxConn) error {
 	b := retry.NewConstant(1 * time.Second)
 	b = retry.WithMaxRetries(3, b)
 	return retry.Do(ctx, b, func(ctx context.Context) error {
-		exists, err := p.store.TableExists(ctx, conn)
+		exists, err := p.store.TableExists(ctx, db)
 		if err == nil && exists {
 			return nil
 		} else if err != nil && errors.Is(err, errors.ErrUnsupported) {
@@ -374,7 +406,7 @@ func (p *Provider) tryEnsureVersionTable(ctx context.Context, conn *sql.Conn) er
 			// Note: This check must occur outside any transaction, as a failed query would
 			// otherwise cause the entire transaction to roll back. The error logs generated by this
 			// approach are expected and can be safely ignored.
-			if res, err := p.store.GetMigration(ctx, conn, 0); err == nil && res != nil {
+			if res, err := p.store.GetMigration(ctx, db, 0); err == nil && res != nil {
 				return nil
 			}
 			// Fallthrough to create the table.
@@ -385,16 +417,16 @@ func (p *Provider) tryEnsureVersionTable(ctx context.Context, conn *sql.Conn) er
 		if p.cfg.isolateDDL {
 			// If isolation is enabled, we create the version table separately to ensure subsequent
 			// DML operations are not mixed with DDL.
-			if err := p.store.CreateVersionTable(ctx, conn); err != nil {
+			if err := p.store.CreateVersionTable(ctx, db); err != nil {
 				return retry.RetryableError(fmt.Errorf("create version table: %w", err))
 			}
-			if err := p.store.Insert(ctx, conn, database.InsertRequest{Version: 0}); err != nil {
+			if err := p.store.Insert(ctx, db, database.InsertRequest{Version: 0}); err != nil {
 				return retry.RetryableError(fmt.Errorf("insert zero version: %w", err))
 			}
 		} else {
 			// If DDL isolation is not enabled, we can create the version table and insert the zero
 			// version in a single transaction.
-			if err := beginTx(ctx, conn, func(tx *sql.Tx) error {
+			if err := beginTx(ctx, db, func(tx *sql.Tx) error {
 				if err := p.store.CreateVersionTable(ctx, tx); err != nil {
 					return err
 				}

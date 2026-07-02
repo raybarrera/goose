@@ -27,6 +27,7 @@ type Provider struct {
 	// database.
 	mu sync.Mutex
 
+	dialect          Dialect
 	db               *sql.DB
 	store            *controller.StoreController
 	versionTableOnce sync.Once
@@ -102,10 +103,11 @@ func NewProvider(dialect Dialect, db *sql.DB, fsys fs.FS, opts ...ProviderOption
 	if store.Tablename() == "" {
 		return nil, errors.New("invalid store implementation: table name must not be empty")
 	}
-	return newProvider(db, store, fsys, cfg, registeredGoMigrations /* global */)
+	return newProvider(dialect, db, store, fsys, cfg, registeredGoMigrations /* global */)
 }
 
 func newProvider(
+	dialect Dialect,
 	db *sql.DB,
 	store database.Store,
 	fsys fs.FS,
@@ -148,6 +150,7 @@ func newProvider(
 		return nil, ErrNoMigrations
 	}
 	return &Provider{
+		dialect:    dialect,
 		db:         db,
 		fsys:       fsys,
 		cfg:        cfg,
@@ -352,7 +355,7 @@ func (p *Provider) up(
 	if version < 1 {
 		return nil, errInvalidVersion
 	}
-	conn, cleanup, err := p.initialize(ctx, true)
+	db, cleanup, err := p.initialize(ctx, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize: %w", err)
 	}
@@ -382,7 +385,7 @@ func (p *Provider) up(
 		//
 		// And in cases where users do use out-of-order migrations, we need to build a list of older
 		// migrations that need to be applied, so we need to query for all migrations anyways.
-		dbMigrations, err := p.store.ListMigrations(ctx, conn)
+		dbMigrations, err := p.store.ListMigrations(ctx, db)
 		if err != nil {
 			return nil, err
 		}
@@ -406,7 +409,7 @@ func (p *Provider) up(
 			apply = append(apply, m)
 		}
 	}
-	return p.runMigrations(ctx, conn, apply, sqlparser.DirectionUp, byOne)
+	return p.runMigrations(ctx, db, apply, sqlparser.DirectionUp, byOne)
 }
 
 func (p *Provider) down(
@@ -414,7 +417,7 @@ func (p *Provider) down(
 	byOne bool,
 	version int64,
 ) (_ []*MigrationResult, retErr error) {
-	conn, cleanup, err := p.initialize(ctx, true)
+	db, cleanup, err := p.initialize(ctx, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize: %w", err)
 	}
@@ -433,9 +436,9 @@ func (p *Provider) down(
 		} else {
 			downMigrations = p.migrations
 		}
-		return p.runMigrations(ctx, conn, downMigrations, sqlparser.DirectionDown, byOne)
+		return p.runMigrations(ctx, db, downMigrations, sqlparser.DirectionDown, byOne)
 	}
-	dbMigrations, err := p.store.ListMigrations(ctx, conn)
+	dbMigrations, err := p.store.ListMigrations(ctx, db)
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +465,7 @@ func (p *Provider) down(
 		}
 		apply = append(apply, m)
 	}
-	return p.runMigrations(ctx, conn, apply, sqlparser.DirectionDown, byOne)
+	return p.runMigrations(ctx, db, apply, sqlparser.DirectionDown, byOne)
 }
 
 func (p *Provider) apply(
@@ -477,7 +480,7 @@ func (p *Provider) apply(
 	if err != nil {
 		return nil, err
 	}
-	conn, cleanup, err := p.initialize(ctx, true)
+	db, cleanup, err := p.initialize(ctx, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize: %w", err)
 	}
@@ -492,10 +495,10 @@ func (p *Provider) apply(
 
 	if p.cfg.disableVersioning {
 		// If versioning is disabled, we simply run the migration.
-		return p.runMigrations(ctx, conn, []*Migration{m}, d, true)
+		return p.runMigrations(ctx, db, []*Migration{m}, d, true)
 	}
 
-	result, err := p.store.GetMigration(ctx, conn, version)
+	result, err := p.store.GetMigration(ctx, db, version)
 	if err != nil && !errors.Is(err, database.ErrVersionNotFound) {
 		return nil, err
 	}
@@ -512,11 +515,11 @@ func (p *Provider) apply(
 	if !direction && result == nil {
 		return nil, fmt.Errorf("version %d: %w", version, ErrNotApplied)
 	}
-	return p.runMigrations(ctx, conn, []*Migration{m}, d, true)
+	return p.runMigrations(ctx, db, []*Migration{m}, d, true)
 }
 
 func (p *Provider) getVersions(ctx context.Context) (current, target int64, retErr error) {
-	conn, cleanup, err := p.initialize(ctx, false)
+	db, cleanup, err := p.initialize(ctx, false)
 	if err != nil {
 		return -1, -1, fmt.Errorf("failed to initialize: %w", err)
 	}
@@ -532,7 +535,7 @@ func (p *Provider) getVersions(ctx context.Context) (current, target int64, retE
 		return -1, target, nil
 	}
 
-	current, err = p.store.GetLatestVersion(ctx, conn)
+	current, err = p.store.GetLatestVersion(ctx, db)
 	if err != nil {
 		if errors.Is(err, database.ErrVersionNotFound) {
 			return -1, target, errMissingZeroVersion
@@ -543,7 +546,7 @@ func (p *Provider) getVersions(ctx context.Context) (current, target int64, retE
 }
 
 func (p *Provider) hasPending(ctx context.Context) (_ bool, retErr error) {
-	conn, cleanup, err := p.initialize(ctx, false)
+	db, cleanup, err := p.initialize(ctx, false)
 	if err != nil {
 		return false, fmt.Errorf("failed to initialize: %w", err)
 	}
@@ -572,7 +575,7 @@ func (p *Provider) hasPending(ctx context.Context) (_ bool, retErr error) {
 	//      allow silently ignoring missing migrations. This would be useful for users that have built
 	//      checks that prevent missing migrations from being introduced.
 
-	dbMigrations, err := p.store.ListMigrations(ctx, conn)
+	dbMigrations, err := p.store.ListMigrations(ctx, db)
 	if err != nil {
 		return false, err
 	}
@@ -607,7 +610,7 @@ func getVersionsFromListMigrations(in []*database.ListMigrationsResult) []int64 
 }
 
 func (p *Provider) status(ctx context.Context) (_ []*MigrationStatus, retErr error) {
-	conn, cleanup, err := p.initialize(ctx, true)
+	db, cleanup, err := p.initialize(ctx, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize: %w", err)
 	}
@@ -628,7 +631,7 @@ func (p *Provider) status(ctx context.Context) (_ []*MigrationStatus, retErr err
 		// If versioning is disabled, we can't check the database for applied migrations, so we
 		// assume all migrations are pending.
 		if !p.cfg.disableVersioning {
-			dbResult, err := p.store.GetMigration(ctx, conn, m.Version)
+			dbResult, err := p.store.GetMigration(ctx, db, m.Version)
 			if err != nil && !errors.Is(err, database.ErrVersionNotFound) {
 				return nil, err
 			}
@@ -644,12 +647,12 @@ func (p *Provider) status(ctx context.Context) (_ []*MigrationStatus, retErr err
 }
 
 // getDBMaxVersion returns the highest version recorded in the database, regardless of the order in
-// which migrations were applied. conn may be nil, in which case a connection is initialized.
-func (p *Provider) getDBMaxVersion(ctx context.Context, conn *sql.Conn) (_ int64, retErr error) {
-	if conn == nil {
+// which migrations were applied. db may be nil, in which case a connection is initialized.
+func (p *Provider) getDBMaxVersion(ctx context.Context, db database.DBTxConn) (_ int64, retErr error) {
+	if db == nil {
 		var cleanup func() error
 		var err error
-		conn, cleanup, err = p.initialize(ctx, true)
+		db, cleanup, err = p.initialize(ctx, true)
 		if err != nil {
 			return 0, err
 		}
@@ -658,7 +661,7 @@ func (p *Provider) getDBMaxVersion(ctx context.Context, conn *sql.Conn) (_ int64
 		}()
 	}
 
-	latest, err := p.store.GetLatestVersion(ctx, conn)
+	latest, err := p.store.GetLatestVersion(ctx, db)
 	if err != nil {
 		if errors.Is(err, database.ErrVersionNotFound) {
 			return 0, errMissingZeroVersion
